@@ -22,6 +22,22 @@ def old_manifest(output):
  if not p.exists():return None
  return json.loads(base64.b64decode(json.loads(p.read_text())['payload']))
 
+# Safari 17 cannot compile counted repetition, regex alternation, or \d. This
+# exact EasyList rule can be represented without them by expanding each TLD.
+# Do not generalize this transformation: a changed upstream rule must be reviewed.
+EASYLIST_MEDIA_RULE=r'/^https?:\/\/[a-z]{10,}\.(cfd|click|cyou|online|pro|qpon|rest|shop|site|space|store|top|website|xyz)\/\d{6,}\/\d{6,}\/[a-z]$/$media,third-party'
+EASYLIST_MEDIA_TLDS=('cfd','click','cyou','online','pro','qpon','rest','shop','site','space','store','top','website','xyz')
+def adapt_easylist(text):
+ lines=text.splitlines(keepends=True)
+ matches=sum(line.rstrip('\r\n')==EASYLIST_MEDIA_RULE for line in lines)
+ if matches>1:raise ValueError('Duplicate EasyList media rule requires review')
+ if not matches:return text,[]
+ filtered=''.join(line for line in lines if line.rstrip('\r\n')!=EASYLIST_MEDIA_RULE)
+ pattern='^https?://'+'[a-z]'*10+'[a-z]*'+r'\.'
+ path='/'+'[0-9]'*6+'[0-9]*'+'/'+'[0-9]'*6+'[0-9]*'+'/[a-z]$'
+ replacements=[{'trigger':{'url-filter':pattern+tld+path,'resource-type':['media'],'load-type':['third-party']},'action':{'type':'block'}} for tld in EASYLIST_MEDIA_TLDS]
+ return filtered,replacements
+
 def refresh(work,previous):
  converter=work/'converter'
  run(['git','clone','--quiet','https://github.com/AdguardTeam/SafariConverterLib.git',str(converter)])
@@ -41,10 +57,14 @@ def refresh(work,previous):
   raw=rawfile.read_bytes();text=raw.decode('utf-8-sig')
   expected=('creativecommons.org/licenses/by/3.0' if source_license=='CC-BY-3.0' else 'creativecommons.org/licenses/by-sa/3.0')
   if not text.startswith('[Adblock Plus') or not any(x in text[:6000] for x in (expected,'easylist.to/pages/licence.html')):raise ValueError('Review format or license change: '+pack_id)
+  replacements=[]
+  if pack_id=='ads':
+   filtered,replacements=adapt_easylist(text)
+   if replacements:rawfile.write_text(filtered,encoding='utf-8')
   result=json.loads(subprocess.check_output([str(converter/'.build/release/ConverterTool'),'convert','--input-path',str(rawfile),'--safari-version','17','--advanced-blocking','true']))
   if result['discardedSafariRules']:raise ValueError('Native capacity exceeded: '+pack_id)
   if pack_id in baseline and result['errorsCount']>baseline[pack_id]['conversionErrors']:raise ValueError('New conversion errors require review: '+pack_id)
-  rules=extras.get(pack_id,[])+json.loads(result['safariRulesJSON'])
+  rules=extras.get(pack_id,[])+replacements+json.loads(result['safariRulesJSON'])
   if not 0<len(rules)<149000:raise ValueError('Invalid count: '+pack_id)
   data=encode(rules);(work/(pack_id+'.json')).write_bytes(data)
   modified=next((s.split(': ',1)[1] for s in text.splitlines()[:25] if s.startswith('! Last modified: ')),'')
